@@ -1,0 +1,343 @@
+# Spotaya — Technical Architecture Blueprint
+## Phase 1 of 4: System Architecture, Database Design, API Specification & Backend Services
+
+> **Scope note:** This is Phase 1 of a four-part technical blueprint. This document covers the foundation layer — technology stack, system architecture, database, API, security, and DevOps. Phase 2 will cover the Flutter mobile app architecture, Phase 3 the AI recommendation engine, and Phase 4 the Business and Admin dashboards. Business/strategy chapters (market research, personas, financial model, GTM, etc.) are a separate track and were not requested in this phase.
+
+---
+
+## 1. Technology Stack — Selection & Justification
+
+Every choice below is optimized for a **pre-seed/seed-stage startup** that genuinely intends to scale to 10M+ users, not for a company that already has that scale. The guiding principle: **defer infrastructure complexity until traffic demands it, but never choose a technology that blocks the scale-up path.**
+
+| Layer | Choice | Why | Alternatives considered |
+|---|---|---|---|
+| Mobile framework | **Flutter (Dart)** | Single codebase for iOS/Android, near-native performance, strong for map-heavy/animation-heavy UIs like a discovery feed | React Native (larger JS talent pool in Egypt, but weaker native map/animation performance) |
+| Backend framework | **NestJS (Node.js/TypeScript)**, modular monolith | Fast to hire for in Egypt, strong typing reduces bugs, modular structure lets you peel services into microservices later without a rewrite | Go (better raw throughput, but slower feature velocity pre-PMF); Django (mature, but Python async story is weaker for real-time features) |
+| Primary database | **PostgreSQL + PostGIS** | Native geospatial queries (radius search, "cafés within 5km") are a core product feature, not an add-on. ACID guarantees matter for subscriptions/payments | MongoDB (flexible schema, but geospatial + relational integrity for billing is worse) |
+| Cache / session store | **Redis** | Sub-millisecond reads for feed ranking, rate limiting, session tokens, leaderboard-style "trending this week" counters | Memcached (no built-in data structures for ranking/geo) |
+| Search engine | **OpenSearch** (Elasticsearch fork) | Typo-tolerant full-text search over place names/tags, faceted filtering (cuisine, price, mood), open-source licensing avoids Elastic's SSPL issues | Algolia (excellent DX, but per-search pricing gets expensive fast at scale) |
+| Object storage | **S3-compatible storage (AWS S3 / Cloudflare R2)** | Place photos, business media, cheap at scale, integrates with CDN | — |
+| Auth | **Firebase Authentication** | Managed, handles phone-OTP (dominant login method in Egypt) and social login out of the box, cheap at MVP scale, plugs directly into Flutter | Auth0 (pricier at scale); self-hosted (Ory/Keycloak — unnecessary ops burden pre-PMF) |
+| Payments | **Paymob** (primary) + **Fawry** (cash-in alternative), **Stripe** added at MENA/international expansion | Paymob and Fawry are the two payment rails Egyptian SMBs actually trust and use; card penetration alone would exclude many target businesses | Stripe alone (doesn't support most local payment methods in Egypt) |
+| Maps | **Google Maps Platform** | Best POI/place data density for Egypt; users already trust Google Maps pins | Mapbox (better pricing at scale, weaker local POI data — revisit at Series A) |
+| Push notifications | **Firebase Cloud Messaging (FCM)** | Free, native Flutter plugin support, unified iOS/Android delivery | OneSignal (nice dashboard, but FCM is free and sufficient) |
+| Product analytics | **PostHog** (self-hostable, generous free tier) + **Firebase Analytics** (basic funnels) | Keeps analytics cost near-zero pre-revenue while giving full event tracking | Amplitude/Mixpanel (better polish, but costly pre-revenue) |
+| AI / LLM layer | **Anthropic/OpenAI API** for chatbot + review summarization; lightweight custom models (LightFM / scikit-learn) for recommendations, detailed in Phase 3 | Managed LLM APIs ship the chatbot in weeks, not months; custom recommender is cheap to run and doesn't need a foundation model | Fully custom LLM (unjustifiable cost/complexity pre-PMF) |
+| Cloud provider | **AWS**, with a deliberately staged rollout (below) | Broadest managed-service coverage (RDS Postgres w/ PostGIS, ElastiCache, OpenSearch Service, SageMaker, CloudFront), acceptable latency to Egypt via Bahrain/UAE regions | GCP (excellent AI tooling, but weaker regional presence); DigitalOcean (cheaper, but you outgrow it before Series A) |
+
+### Staged infrastructure rollout (avoid over-engineering)
+
+```mermaid
+graph LR
+    A[Stage 1: 0–50K users<br/>Single-region AWS<br/>RDS single instance<br/>ECS Fargate, 2 tasks<br/>Est. $150–400/mo] --> B[Stage 2: 50K–1M users<br/>RDS Multi-AZ + read replica<br/>ElastiCache cluster<br/>OpenSearch managed<br/>Auto-scaling ECS<br/>Est. $2K–8K/mo]
+    B --> C[Stage 3: 1M–10M+ users<br/>EKS/Kubernetes<br/>Postgres read replicas + sharding by city<br/>Multi-AZ, multi-region DR<br/>CDN edge caching<br/>Est. $30K+/mo]
+```
+
+**Assumption:** cost estimates are directional (AWS list pricing, no reserved-instance discounts), meant for planning conversations, not a quote.
+
+---
+
+## 2. High-Level System Architecture
+
+```mermaid
+graph TB
+    subgraph Client
+        FA[Flutter App<br/>iOS / Android]
+        BW[Business Web Dashboard]
+        AW[Admin Web Dashboard]
+    end
+
+    subgraph Edge
+        CDN[CloudFront CDN]
+        WAF[AWS WAF]
+    end
+
+    subgraph API_Layer["API Layer"]
+        GW[API Gateway<br/>NestJS Gateway Service]
+    end
+
+    subgraph Services["Backend Services (Modular Monolith)"]
+        AuthS[Auth Service]
+        PlaceS[Places Service]
+        RecS[Recommendation Service]
+        SearchS[Search Service]
+        ReviewS[Reviews Service]
+        BizS[Business Mgmt Service]
+        PaySvc[Payments Service]
+        NotifS[Notification Service]
+        ChatS[AI Chatbot Service]
+    end
+
+    subgraph Data["Data Layer"]
+        PG[(PostgreSQL + PostGIS)]
+        RD[(Redis)]
+        OS[(OpenSearch)]
+        S3[(S3 Object Storage)]
+    end
+
+    subgraph Async["Async / Messaging"]
+        MQ[SQS / EventBridge]
+        Worker[Background Workers]
+    end
+
+    subgraph External["Third-Party"]
+        FBA[Firebase Auth]
+        FCM[Firebase Cloud Messaging]
+        GMaps[Google Maps API]
+        Paymob[Paymob / Fawry]
+        LLM[Anthropic/OpenAI API]
+    end
+
+    FA --> CDN --> WAF --> GW
+    BW --> WAF
+    AW --> WAF
+
+    GW --> AuthS & PlaceS & RecS & SearchS & ReviewS & BizS & PaySvc & NotifS & ChatS
+
+    AuthS <--> FBA
+    PlaceS --> PG
+    PlaceS --> GMaps
+    RecS --> PG
+    RecS --> RD
+    SearchS --> OS
+    ReviewS --> PG
+    ReviewS --> LLM
+    BizS --> PG
+    PaySvc --> Paymob
+    PaySvc --> PG
+    NotifS --> FCM
+    ChatS --> LLM
+    ChatS --> RD
+
+    Services --> MQ --> Worker
+    Worker --> PG
+    Worker --> OS
+    Worker --> S3
+```
+
+**Design rationale:** the backend is a **modular monolith**, not microservices, at launch. Each "service" in the diagram is a NestJS module with a clean internal boundary — this gives you microservices-style separation of concerns without the operational overhead (service discovery, distributed tracing, network latency between services) that a 3-person engineering team can't support yet. When a specific module (most likely Recommendation or Search) needs independent scaling, it's extracted into its own deployable service — the module boundary makes that a low-risk operation instead of a rewrite.
+
+---
+
+## 3. Backend Services — Detailed Breakdown
+
+| Service (module) | Responsibility | Key endpoints (examples) |
+|---|---|---|
+| **Auth Service** | Verifies Firebase ID tokens, issues internal session JWTs, manages roles (user / business owner / admin) | `POST /auth/session`, `GET /auth/me` |
+| **Places Service** | CRUD for places, categories, geolocation queries, photo management | `GET /places/nearby`, `GET /places/:id`, `POST /places` (business-owner scoped) |
+| **Recommendation Service** | Serves personalized feed, mood/weather-aware suggestions, itinerary generation (full detail in Phase 3) | `GET /recommendations/feed`, `POST /recommendations/itinerary` |
+| **Search Service** | Full-text + faceted search against OpenSearch, autocomplete | `GET /search?q=`, `GET /search/autocomplete` |
+| **Reviews Service** | Review CRUD, triggers AI summarization + fake-review detection jobs | `POST /places/:id/reviews`, `GET /places/:id/reviews/summary` |
+| **Business Management Service** | Business onboarding, verification workflow, branch management, analytics aggregation | `POST /business/onboard`, `GET /business/:id/analytics` |
+| **Payments Service** | Subscription billing, Paymob/Fawry webhook handling, invoice generation | `POST /payments/subscribe`, `POST /webhooks/paymob` |
+| **Notification Service** | Push notification dispatch, in-app notification feed, preference management | `POST /notifications/send` (internal), `GET /notifications` |
+| **AI Chatbot Service** | Conversational place-discovery assistant, session/context management | `POST /chat/message` |
+
+**Non-functional requirement baked into every service:** every write to a "hot" read path (place details, feed) invalidates the relevant Redis cache key synchronously; every write that affects search relevance (new place, review count change) emits an event to the queue for async OpenSearch reindexing rather than blocking the request.
+
+---
+
+## 4. Authentication Flow
+
+```mermaid
+sequenceDiagram
+    participant U as Flutter App
+    participant FB as Firebase Auth
+    participant GW as API Gateway
+    participant AuthS as Auth Service
+    participant PG as PostgreSQL
+
+    U->>FB: Sign in (phone OTP / Google / Apple)
+    FB-->>U: Firebase ID Token
+    U->>GW: POST /auth/session (Firebase ID Token)
+    GW->>AuthS: Verify token
+    AuthS->>FB: Validate ID token (Admin SDK)
+    FB-->>AuthS: Token valid, uid, claims
+    AuthS->>PG: Upsert user record, fetch role
+    PG-->>AuthS: User row (role, subscription tier)
+    AuthS-->>U: Internal JWT (short-lived) + refresh token
+    Note over U,AuthS: Subsequent requests use internal JWT in Authorization header
+    U->>GW: GET /places/nearby (Bearer internal JWT)
+    GW->>GW: Verify JWT signature + expiry
+    GW->>PlaceS: Forward request with user context
+```
+
+**Why not use the Firebase ID token directly on every request:** Firebase token verification requires a round-trip (or cached public key check) on every call; issuing a short-lived internal JWT after the first verification lets the gateway validate requests locally (signature check only) for the token's lifetime, which matters once you're doing millions of requests/day.
+
+---
+
+## 5. Database Design
+
+### Core schema (simplified, primary tables only)
+
+```mermaid
+erDiagram
+    USERS ||--o{ REVIEWS : writes
+    USERS ||--o{ FAVORITES : saves
+    USERS ||--o{ SUBSCRIPTIONS : holds
+    USERS {
+        uuid id PK
+        string firebase_uid
+        string display_name
+        string phone
+        enum role
+        jsonb preferences
+        timestamp created_at
+    }
+    PLACES ||--o{ REVIEWS : has
+    PLACES ||--o{ FAVORITES : appears_in
+    PLACES ||--o{ PLACE_CATEGORIES : tagged_with
+    PLACES {
+        uuid id PK
+        string name
+        text description
+        geography location
+        uuid business_id FK
+        enum status
+        int price_tier
+        jsonb mood_tags
+        timestamp created_at
+    }
+    BUSINESSES ||--o{ PLACES : owns
+    BUSINESSES ||--o{ SUBSCRIPTIONS : pays_for
+    BUSINESSES {
+        uuid id PK
+        string legal_name
+        enum verification_status
+        uuid owner_user_id FK
+    }
+    CATEGORIES ||--o{ PLACE_CATEGORIES : classifies
+    CATEGORIES {
+        uuid id PK
+        string name
+        string parent_category_id
+    }
+    PLACE_CATEGORIES {
+        uuid place_id FK
+        uuid category_id FK
+    }
+    REVIEWS {
+        uuid id PK
+        uuid user_id FK
+        uuid place_id FK
+        int rating
+        text body
+        jsonb ai_summary_meta
+        boolean flagged_fake
+        timestamp created_at
+    }
+    FAVORITES {
+        uuid user_id FK
+        uuid place_id FK
+        timestamp created_at
+    }
+    SUBSCRIPTIONS {
+        uuid id PK
+        uuid business_id FK
+        enum tier
+        enum status
+        date started_at
+        date renews_at
+    }
+```
+
+**Notable design decisions:**
+- `PLACES.location` uses PostGIS's `geography` type, indexed with a **GiST index**, so "places within 5km" is a single indexed query (`ST_DWithin`) rather than an application-layer distance calculation over every row.
+- `mood_tags` and `preferences` are `jsonb` — these evolve fast in the first year as you learn what actually drives recommendations, and a rigid relational schema would mean constant migrations.
+- Reviews carry `ai_summary_meta` and `flagged_fake` directly rather than in a separate table, since they're always read together with the review.
+- Soft-delete pattern (`status` enum, not row deletion) on `PLACES` and `BUSINESSES` — you need historical data intact for analytics and dispute resolution.
+
+**Assumption:** full schema (indexes, constraints, migration scripts) is out of scope for this document; this shows the entity relationships and the reasoning behind the non-obvious choices. A DDL script can be generated separately once you're ready to scaffold the database.
+
+---
+
+## 6. Search Architecture
+
+- **Write path:** every place create/update event is published to the queue → a worker denormalizes the place (flattening category names, business name, aggregate rating) into an OpenSearch document. Search never queries Postgres directly.
+- **Read path:** the Search Service queries OpenSearch with a combination of full-text match (place name, description, tags) and filters (price tier, category, geo-distance) using OpenSearch's native `geo_distance` filter.
+- **Autocomplete:** a separate lightweight `edge n-gram` analyzer index for sub-100ms suggestion-as-you-type.
+- **Trending signal:** a scheduled worker recomputes a "trending score" (recent favorites + views, time-decayed) every 15 minutes and writes it as a boost field on the OpenSearch document, so "trending this week" is a sort parameter, not a live aggregation.
+
+---
+
+## 7. Caching, CDN & Message Queues
+
+| Concern | Approach |
+|---|---|
+| Feed/recommendation caching | Redis, keyed by `user_id + location_bucket`, 5-minute TTL — balances freshness against recompute cost |
+| Place detail caching | Redis, keyed by `place_id`, invalidated on write | 
+| Rate limiting | Redis token-bucket per user/IP at the API Gateway |
+| Static assets (place photos, app assets) | CloudFront CDN in front of S3, long cache TTL with content-hashed filenames |
+| Async work (reindexing, notification fan-out, AI summarization jobs) | SQS queues per job type, consumed by horizontally-scalable worker processes |
+| Event-driven triggers (e.g., "business verified" → send welcome email + unlock dashboard) | EventBridge for cross-service events, decoupling services from each other |
+
+---
+
+## 8. Logging, Monitoring & Disaster Recovery
+
+- **Logging:** structured JSON logs (via Pino) shipped to CloudWatch Logs, with a correlation ID propagated from the API Gateway through every downstream service call for request tracing.
+- **Monitoring:** CloudWatch metrics + Grafana dashboards for latency/error-rate/throughput per service; PagerDuty (or a free alternative like Better Uptime at MVP stage) for on-call alerting on SLO breaches.
+- **Disaster recovery:** RDS automated snapshots (daily, 7-day retention at Stage 1; point-in-time recovery enabled from Stage 2 onward), cross-region snapshot replication introduced at Stage 3. Target RPO of 24h at launch, tightening to <1h once paying business customers are on the platform (their billing data has a lower acceptable data-loss window).
+- **Recovery Time Objective (RTO):** documented and tested quarterly once the platform has paying customers — an untested DR plan is not a DR plan.
+
+---
+
+## 9. Security Architecture
+
+- **Transport:** TLS 1.2+ everywhere, HSTS enforced.
+- **AuthZ:** role-based access control (user / business_owner / admin) enforced at the API Gateway layer via JWT claims, with row-level ownership checks in each service (a business owner can only mutate their own places).
+- **Secrets:** AWS Secrets Manager, never in environment files committed to the repo.
+- **PII handling:** phone numbers and precise location history are the two most sensitive fields — encrypted at rest (RDS encryption), access-logged, and excluded from analytics exports by default.
+- **WAF:** AWS WAF in front of the API Gateway for basic bot/DDoS/SQLi/XSS filtering.
+- **Dependency security:** automated dependency vulnerability scanning (Dependabot / Snyk) in CI.
+- **Payment data:** Spotaya never stores raw card data — Paymob/Fawry handle PCI-DSS scope entirely; Spotaya only stores tokenized references and subscription status.
+
+---
+
+## 10. CI/CD Pipelines & Deployment Strategy
+
+```mermaid
+graph LR
+    Dev[Developer Push] --> PR[Pull Request]
+    PR --> Lint[Lint + Type Check]
+    Lint --> Test[Unit + Integration Tests]
+    Test --> Build[Build Docker Image]
+    Build --> Scan[Vulnerability Scan]
+    Scan --> Staging[Deploy to Staging<br/>ECS Fargate]
+    Staging --> E2E[E2E Smoke Tests]
+    E2E --> Approve{Manual Approval}
+    Approve -->|Approved| Prod[Blue/Green Deploy to Production]
+    Approve -->|Rejected| Dev
+    Prod --> Monitor[Post-deploy monitoring<br/>auto-rollback on error spike]
+```
+
+- **Branching:** trunk-based development with short-lived feature branches, feature flags (e.g., LaunchDarkly free tier or a simple in-house flag table) for incomplete features merged to main.
+- **Mobile CI/CD:** Codemagic or GitHub Actions + Fastlane for Flutter builds, automated TestFlight/Play Store internal track uploads on merge to `release/*` branches.
+- **Deployment strategy:** blue/green on ECS Fargate at Stage 1–2; canary rollouts (5% → 25% → 100%) once on Kubernetes at Stage 3, gated by error-rate and latency thresholds.
+
+---
+
+## 11. Scalability, Cost & Performance Optimization
+
+- **Read scaling:** RDS read replicas for feed/search-adjacent read-heavy queries, writes stay on primary.
+- **Horizontal scaling:** stateless NestJS services behind an Application Load Balancer, auto-scaled on CPU + request-count-per-target.
+- **Hot-path optimization:** the "nearby places" query — the single most frequent query in the app — is the one query worth hand-tuning: PostGIS GiST index, Redis geo-bucket caching, and a hard result-limit (never return more than the UI can render) to keep p99 latency low.
+- **Cost optimization levers, roughly in order of impact:** (1) CDN caching to cut origin bandwidth, (2) Redis caching to cut DB read load, (3) reserved instances / Savings Plans once traffic is predictable, (4) S3 lifecycle rules to move old photos to cheaper storage tiers, (5) right-sizing Fargate task CPU/memory based on actual utilization rather than guessed defaults.
+- **Performance budget:** p95 API latency target <300ms for read endpoints, <800ms for write endpoints; Flutter app cold start <2s — both tracked as explicit SLOs once you have real traffic to measure against.
+
+---
+
+## Chapter Summary & Assumptions
+
+**Summary:** the architecture is a modular monolith on AWS, built around PostgreSQL+PostGIS as the source of truth, Redis for speed, and OpenSearch for discovery — deliberately staged so you're not paying Series-A infrastructure costs at pre-seed traffic, while keeping every module cleanly separable for the day it needs to scale independently.
+
+**Key assumptions made in this phase:**
+1. Team size at launch is small (2–5 engineers) — this is why a modular monolith was chosen over microservices.
+2. Initial launch is Cairo/Giza only, so multi-region infrastructure is deferred to Stage 3.
+3. Egypt-specific payment rails (Paymob, Fawry) are non-negotiable for the business model; Stripe is additive, not primary.
+4. Cost figures are directional AWS list-price estimates, not a procurement quote.
+5. The Recommendation Service and AI Chatbot Service are stubbed here at the interface level — full internals (models, data pipeline, prompts) are covered in Phase 3.
+
+---
+
+*Next: Phase 2 — Flutter Mobile Application Architecture (Clean Architecture layers, state management, folder structure, screen inventory, offline support, and testing strategy).*
